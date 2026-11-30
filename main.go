@@ -16,6 +16,7 @@ import (
 	"time"
 
 	"github.com/TechnoTUT/external-dns-fortigate-webhook/internal/fortigate"
+	"github.com/TechnoTUT/external-dns-fortigate-webhook/internal/metrics"
 	"github.com/TechnoTUT/external-dns-fortigate-webhook/internal/provider"
 	"github.com/TechnoTUT/external-dns-fortigate-webhook/internal/webhook"
 )
@@ -96,6 +97,7 @@ func run() error {
 		TokenInQuery:       tokenInQuery,
 		CAFile:             env("FORTIGATE_CA_FILE", ""),
 		InsecureSkipVerify: insecure,
+		Log:                log,
 	})
 	if err != nil {
 		return err
@@ -104,10 +106,13 @@ func run() error {
 		log.Warn("not verifying the FortiGate certificate (FORTIGATE_INSECURE_SKIP_VERIFY)")
 	}
 
+	reverse := envList("FORTIGATE_REVERSE_ZONES")
+	zones := metrics.NewZones(append([]string{zone}, reverse...)...)
 	p := provider.New(client, provider.Config{
 		ForwardZone:  zone,
-		ReverseZones: envList("FORTIGATE_REVERSE_ZONES"),
+		ReverseZones: reverse,
 		DryRun:       dryRun,
+		Observe:      zones.Observe,
 	}, log)
 	srv := webhook.New(p, log)
 
@@ -115,7 +120,7 @@ func run() error {
 	defer stop()
 
 	api := &http.Server{Addr: env("WEBHOOK_ADDR", "127.0.0.1:8888"), Handler: srv.APIHandler(), ReadHeaderTimeout: 5 * time.Second}
-	health := &http.Server{Addr: env("HEALTH_ADDR", ":8080"), Handler: srv.HealthHandler(), ReadHeaderTimeout: 5 * time.Second}
+	health := &http.Server{Addr: env("HEALTH_ADDR", ":8080"), Handler: srv.HealthHandler(zones), ReadHeaderTimeout: 5 * time.Second}
 	errc := make(chan error, 2)
 	for _, s := range []*http.Server{api, health} {
 		go func() {
@@ -143,6 +148,7 @@ func run() error {
 	}
 	srv.SetReady(true)
 
+	repeat := repeatLog{log: log, every: time.Hour, now: time.Now}
 	tick := time.NewTicker(resync)
 	defer tick.Stop()
 	for {
@@ -152,10 +158,39 @@ func run() error {
 		case err := <-errc:
 			return err
 		case <-tick.C:
-			if err := p.SyncReverse(ctx); err != nil {
-				log.Error("cannot repair reverse zones", "err", err)
-			}
+			repeat.report(p.SyncReverse(ctx))
 		}
+	}
+}
+
+// repeatLog logs a failure of the reverse sync when it appears or changes, and otherwise once
+// per interval, so that a lasting failure does not fill the log.
+type repeatLog struct {
+	log    *slog.Logger
+	every  time.Duration
+	now    func() time.Time
+	last   string // the failure, "" while there is none
+	since  time.Time
+	logged time.Time
+	count  int
+}
+
+func (r *repeatLog) report(err error) {
+	now := r.now()
+	if err == nil {
+		if r.last != "" {
+			r.log.Info("reverse zones repaired", "failedSince", r.since, "failures", r.count)
+		}
+		r.last, r.count = "", 0
+		return
+	}
+	if r.last == "" {
+		r.since = now
+	}
+	r.count++
+	if msg := err.Error(); msg != r.last || now.Sub(r.logged) >= r.every {
+		r.log.Error("cannot repair reverse zones", "err", msg, "failedSince", r.since, "failures", r.count)
+		r.last, r.logged = msg, now
 	}
 }
 

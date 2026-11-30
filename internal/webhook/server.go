@@ -49,8 +49,12 @@ func (s *Server) APIHandler() http.Handler {
 }
 
 // HealthHandler serves the health checks called by the kubelet.
-func (s *Server) HealthHandler() http.Handler {
+// metrics, when not nil, is served at /metrics.
+func (s *Server) HealthHandler(metrics http.Handler) http.Handler {
 	mux := http.NewServeMux()
+	if metrics != nil {
+		mux.Handle("GET /metrics", metrics)
+	}
 	mux.HandleFunc("GET /healthz", func(w http.ResponseWriter, _ *http.Request) {
 		w.WriteHeader(http.StatusOK)
 		_, _ = w.Write([]byte("ok"))
