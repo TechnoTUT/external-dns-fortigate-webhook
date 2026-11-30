@@ -3,6 +3,7 @@ package provider
 import (
 	"fmt"
 	"net/netip"
+	"slices"
 	"strconv"
 	"strings"
 
@@ -52,39 +53,94 @@ func reversePrefix(domain string) (netip.Prefix, error) {
 	return netip.Prefix{}, fmt.Errorf("%s: not a reverse zone", domain)
 }
 
-// reverseEntries builds reverse entries from the forward A and AAAA records that fall
-// within prefix. Preserved entries (anything other than PTR) are kept first, unchanged.
-func reverseEntries(fwd recordSet, prefix netip.Prefix, preserved []fortigate.Entry) []fortigate.Entry {
-	out := append([]fortigate.Entry(nil), preserved...)
-	next := 1
-	for _, e := range preserved {
-		if e.ID >= next {
-			next = e.ID + 1
-		}
+// reverseEntries builds the entries of a reverse zone from the forward A and AAAA records
+// that fall within prefix. current is what the zone holds now.
+//
+// Each address gets a single PTR: FortiOS 6.2 rejects the whole table (error -6054), apparently
+// when an address appears twice. If several names share an address, the name already in the zone
+// is kept while it is still valid, otherwise the first name in order is used.
+//
+// An address keeps its entry ID, and a new address gets an ID that no current entry uses, so
+// that an address never moves to an ID another entry holds. Entries other than PTR are kept
+// unchanged and come first.
+func reverseEntries(fwd recordSet, prefix netip.Prefix, current []fortigate.Entry) []fortigate.Entry {
+	type ptr struct {
+		name string // FQDN without the trailing dot
+		ttl  int64
 	}
+	names := map[netip.Addr][]ptr{} // in name order
 	for _, k := range fwd.sortedKeys() {
 		if k.typ != "A" && k.typ != "AAAA" {
 			continue
 		}
 		r := fwd[k]
-		for _, t := range sortedTargets(r.targets) {
+		for t := range r.targets {
 			a, err := netip.ParseAddr(t)
 			if err != nil || !prefix.Contains(a) {
 				continue
 			}
-			// FortiOS appends the reverse zone to a hostname without a trailing dot
-			// (cam1.svc.technotut.net.12.10.in-addr.arpa), so write an FQDN.
-			e := fortigate.Entry{ID: next, Status: "enable", TTL: r.ttl, Hostname: k.name + "."}
-			if a.Is4() {
-				e.Type, e.IP = "PTR", a.String()
-			} else {
-				e.Type, e.IPv6 = "PTR_V6", a.String()
-			}
-			out = append(out, e)
-			next++
+			names[a] = append(names[a], ptr{k.name, r.ttl})
 		}
 	}
+
+	out := preservedReverse(current)
+	next := 1
+	have := map[netip.Addr]fortigate.Entry{}
+	for _, e := range current {
+		next = max(next, e.ID+1)
+		if a, ok := ptrAddr(e); ok {
+			if _, dup := have[a]; !dup {
+				have[a] = e
+			}
+		}
+	}
+
+	addrs := make([]netip.Addr, 0, len(names))
+	for a := range names {
+		addrs = append(addrs, a)
+	}
+	slices.SortFunc(addrs, netip.Addr.Compare)
+	for _, a := range addrs {
+		chosen := names[a][0]
+		old, exists := have[a]
+		id := old.ID
+		if exists {
+			for _, c := range names[a] {
+				if c.name == normName(old.Hostname) {
+					chosen = c
+					break
+				}
+			}
+		} else {
+			id = next
+			next++
+		}
+		// FortiOS appends the reverse zone to a hostname without a trailing dot
+		// (cam1.svc.technotut.net.12.10.in-addr.arpa), so write an FQDN.
+		e := fortigate.Entry{ID: id, Status: "enable", TTL: chosen.ttl, Hostname: chosen.name + "."}
+		if a.Is4() {
+			e.Type, e.IP = "PTR", a.String()
+		} else {
+			e.Type, e.IPv6 = "PTR_V6", a.String()
+		}
+		out = append(out, e)
+	}
 	return out
+}
+
+// ptrAddr returns the address of a PTR or PTR_V6 entry.
+func ptrAddr(e fortigate.Entry) (netip.Addr, bool) {
+	var s string
+	switch strings.ToUpper(e.Type) {
+	case "PTR":
+		s = e.IP
+	case "PTR_V6":
+		s = e.IPv6
+	default:
+		return netip.Addr{}, false
+	}
+	a, err := netip.ParseAddr(strings.TrimSpace(s))
+	return a, err == nil
 }
 
 // preservedReverse returns the entries of a reverse zone that are not PTR records.

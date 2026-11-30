@@ -200,7 +200,7 @@ func (p *Provider) syncReverse(ctx context.Context, fwd recordSet) error {
 			errs = append(errs, err)
 			continue
 		}
-		desired := reverseEntries(fwd, rz.prefix, preservedReverse(z.Entries))
+		desired := reverseEntries(fwd, rz.prefix, z.Entries)
 		if err := p.write(ctx, rz.name, z.Entries, desired); err != nil {
 			errs = append(errs, err)
 		}

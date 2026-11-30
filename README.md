@@ -9,7 +9,7 @@ TechnoTUT uses it in the cluster defined in [TechnoTUT/Infra](https://github.com
 - It runs as a sidecar in the ExternalDNS pod. ExternalDNS calls the webhook API (version 1) on `127.0.0.1:8888`.
 - Supported record types: A, AAAA and CNAME in the forward zone, and PTR and PTR_V6 in reverse zones.
 - On each change set it reads the zone from the FortiGate, applies the changes and replaces the whole `dns-entry` table of the zone with a single PUT. Nothing is written when the result is unchanged, so the FortiGate only saves its configuration (and adds a config revision) when records actually change.
-- When reverse zones are configured, PTR records are derived from the A and AAAA records of the forward zone. The ExternalDNS `--create-ptr` flag is not used. Reverse zones are rebuilt after every change and every `REVERSE_RESYNC_INTERVAL`.
+- When reverse zones are configured, PTR records are derived from the A and AAAA records of the forward zone. The ExternalDNS `--create-ptr` flag is not used. An address gets one PTR even if several names share it: the name already in the zone is kept while it is valid, otherwise the first name in order is used. Reverse zones are rebuilt after every change and every `REVERSE_RESYNC_INTERVAL`.
 - The only dependency is the Go standard library.
 
 ### The zones are dedicated to the webhook
