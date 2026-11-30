@@ -2,6 +2,7 @@ package provider
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"log/slog"
@@ -17,6 +18,7 @@ import (
 type fakeAPI struct {
 	zones map[string]*fortigate.Zone
 	puts  map[string]int
+	fail  map[string]error // PutEntries of the zone returns the error
 }
 
 func (f *fakeAPI) GetZone(_ context.Context, name string) (*fortigate.Zone, error) {
@@ -26,6 +28,9 @@ func (f *fakeAPI) GetZone(_ context.Context, name string) (*fortigate.Zone, erro
 }
 
 func (f *fakeAPI) PutEntries(_ context.Context, name string, entries []fortigate.Entry) error {
+	if err := f.fail[name]; err != nil {
+		return err
+	}
 	f.zones[name].Entries = append([]fortigate.Entry(nil), entries...)
 	f.puts[name]++
 	return nil
@@ -279,5 +284,30 @@ func TestReverseSharedAddressV6(t *testing.T) {
 	got := ptrs(t, reverseEntries(fwd, netip.MustParsePrefix("2001:db8::/32"), cur))
 	if want := map[string]string{"2001:db8::1": "7 b.svc.technotut.net."}; !reflect.DeepEqual(got, want) {
 		t.Fatalf("got %v", got)
+	}
+}
+
+func TestReverseFailureIsObserved(t *testing.T) {
+	f := newFake()
+	f.fail = map[string]error{"rev10.12": errors.New("HTTP 500")}
+	got := map[string]error{}
+	p := New(f, Config{ForwardZone: "svc.technotut.net", ReverseZones: []string{"rev10.12"}, Observe: func(z string, err error) { got[z] = err }},
+		slog.New(slog.NewTextHandler(io.Discard, nil)))
+	ctx := context.Background()
+	if err := p.Init(ctx); err != nil {
+		t.Fatal(err)
+	}
+	err := p.ApplyChanges(ctx, &endpoint.Changes{Create: []*endpoint.Endpoint{{DNSName: "a.svc.technotut.net", RecordType: "A", Targets: []string{"10.12.0.1"}}}})
+	if err == nil || got["svc.technotut.net"] != nil || got["rev10.12"] == nil {
+		t.Fatalf("err %v, observed %v", err, got)
+	}
+	for _, want := range []string{"HTTP 500", "current 2 entries, desired 2", "add [PTR|enable||0|10.12.0.1 a.svc.technotut.net]", "remove [PTR|enable||0|10.12.9.9 stale.svc.technotut.net]"} {
+		if !strings.Contains(err.Error(), want) {
+			t.Errorf("%q not in %q", want, err)
+		}
+	}
+	f.fail = nil
+	if err := p.SyncReverse(ctx); err != nil || got["rev10.12"] != nil {
+		t.Fatalf("err %v, observed %v", err, got)
 	}
 }

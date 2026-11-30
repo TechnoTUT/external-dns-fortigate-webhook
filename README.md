@@ -37,10 +37,22 @@ A FortiGate `dns-entry` cannot hold TXT records, so the ExternalDNS TXT registry
 | `DRY_RUN` | `false` | Log the entries that would be written instead of writing them |
 | `REVERSE_RESYNC_INTERVAL` | `5m` | How often reverse zones are rebuilt |
 | `WEBHOOK_ADDR` | `127.0.0.1:8888` | Webhook API listen address |
-| `HEALTH_ADDR` | `:8080` | `/healthz` and `/readyz` listen address |
+| `HEALTH_ADDR` | `:8080` | `/healthz`, `/readyz` and `/metrics` listen address |
 | `LOG_LEVEL` | `info` | `debug`, `info`, `warn` or `error` |
 
 `/readyz` returns 503 until the webhook has read the zones from the FortiGate after startup.
+
+## Monitoring
+
+If only a reverse zone cannot be written, the forward records still work, the pod stays ready and ExternalDNS reports the failure once and then `All records are already up to date`. Watch `/metrics` (Prometheus text format) instead. Each metric has a `zone` label.
+
+| Metric | Description |
+|---|---|
+| `external_dns_fortigate_zone_last_sync_success` | 1 if the last sync of the zone succeeded, 0 if it failed |
+| `external_dns_fortigate_zone_sync_failures_total` | Number of failed syncs |
+| `external_dns_fortigate_zone_last_success_timestamp_seconds` | Time of the last successful sync |
+
+Reverse zones are synced every `REVERSE_RESYNC_INTERVAL`. The forward zone is synced only when ExternalDNS sends a change, so alert on `last_sync_success` rather than on the age of the last success. The log reports a lasting failure of the reverse zones once an hour, and again when it changes or ends. With `LOG_LEVEL=debug` it contains the whole error response.
 
 ## FortiGate setup
 

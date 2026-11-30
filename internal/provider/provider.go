@@ -8,6 +8,7 @@ package provider
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"log/slog"
 	"net/netip"
@@ -28,6 +29,8 @@ type Config struct {
 	ForwardZone  string   // name of the forward zone in dns-database
 	ReverseZones []string // names of the reverse zones in dns-database; no PTR records when empty
 	DryRun       bool     // log the entries instead of writing them to the FortiGate
+	// Observe, when set, is called with the outcome of every sync of a zone.
+	Observe func(zone string, err error)
 }
 
 type reverseZone struct {
@@ -139,6 +142,7 @@ func (p *Provider) ApplyChanges(ctx context.Context, ch *endpoint.Changes) error
 
 	z, err := p.api.GetZone(ctx, p.cfg.ForwardZone)
 	if err != nil {
+		p.observe(p.cfg.ForwardZone, err)
 		return err
 	}
 	set, preserved := fromEntries(p.domain, z.Entries)
@@ -170,7 +174,9 @@ func (p *Provider) ApplyChanges(ctx context.Context, ch *endpoint.Changes) error
 	}
 
 	desired := set.toEntries(p.domain, preserved)
-	if err := p.write(ctx, p.cfg.ForwardZone, z.Entries, desired); err != nil {
+	err = p.write(ctx, p.cfg.ForwardZone, z.Entries, desired)
+	p.observe(p.cfg.ForwardZone, err)
+	if err != nil {
 		return err
 	}
 	return p.syncReverse(ctx, set)
@@ -186,6 +192,9 @@ func (p *Provider) SyncReverse(ctx context.Context) error {
 	}
 	z, err := p.api.GetZone(ctx, p.cfg.ForwardZone)
 	if err != nil {
+		for _, rz := range p.reverse {
+			p.observe(rz.name, err)
+		}
 		return err
 	}
 	set, _ := fromEntries(p.domain, z.Entries)
@@ -195,20 +204,30 @@ func (p *Provider) SyncReverse(ctx context.Context) error {
 func (p *Provider) syncReverse(ctx context.Context, fwd recordSet) error {
 	var errs []error
 	for _, rz := range p.reverse {
-		z, err := p.api.GetZone(ctx, rz.name)
+		err := p.syncReverseZone(ctx, rz, fwd)
+		p.observe(rz.name, err)
 		if err != nil {
-			errs = append(errs, err)
-			continue
-		}
-		desired := reverseEntries(fwd, rz.prefix, z.Entries)
-		if err := p.write(ctx, rz.name, z.Entries, desired); err != nil {
 			errs = append(errs, err)
 		}
 	}
 	if len(errs) > 0 {
-		return fmt.Errorf("cannot update reverse zones: %v", errs)
+		return fmt.Errorf("cannot update reverse zones: %w", errors.Join(errs...))
 	}
 	return nil
+}
+
+func (p *Provider) syncReverseZone(ctx context.Context, rz reverseZone, fwd recordSet) error {
+	z, err := p.api.GetZone(ctx, rz.name)
+	if err != nil {
+		return err
+	}
+	return p.write(ctx, rz.name, z.Entries, reverseEntries(fwd, rz.prefix, z.Entries))
+}
+
+func (p *Provider) observe(zone string, err error) {
+	if p.cfg.Observe != nil {
+		p.cfg.Observe(zone, err)
+	}
 }
 
 func (p *Provider) write(ctx context.Context, zone string, current, desired []fortigate.Entry) error {
@@ -221,7 +240,7 @@ func (p *Provider) write(ctx context.Context, zone string, current, desired []fo
 		return nil
 	}
 	if err := p.api.PutEntries(ctx, zone, desired); err != nil {
-		return err
+		return fmt.Errorf("%w; %s", err, describeDiff(current, desired))
 	}
 	p.log.Info("zone updated", "zone", zone, "before", len(current), "after", len(desired))
 	return nil

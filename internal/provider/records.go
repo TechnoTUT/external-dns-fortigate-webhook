@@ -273,6 +273,31 @@ func entryKeys(es []fortigate.Entry) []string {
 	return out
 }
 
+// describeDiff summarizes a change of a zone for error messages.
+func describeDiff(current, desired []fortigate.Entry) string {
+	const limit = 5
+	minus := func(a, b []string) string {
+		n := map[string]int{}
+		for _, k := range b {
+			n[k]++
+		}
+		var out []string
+		for _, k := range a {
+			if n[k] > 0 {
+				n[k]--
+				continue
+			}
+			out = append(out, k)
+		}
+		if len(out) > limit {
+			out = append(out[:limit:limit], fmt.Sprintf("and %d more", len(out)-limit))
+		}
+		return strings.Join(out, ", ")
+	}
+	c, d := entryKeys(current), entryKeys(desired)
+	return fmt.Sprintf("current %d entries, desired %d, add [%s], remove [%s]", len(c), len(d), minus(d, c), minus(c, d))
+}
+
 func canonIP(s string) string {
 	if a, err := netip.ParseAddr(strings.TrimSpace(s)); err == nil {
 		return a.String()

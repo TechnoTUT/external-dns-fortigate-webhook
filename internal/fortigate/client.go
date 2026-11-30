@@ -9,6 +9,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"log/slog"
 	"net/http"
 	"net/url"
 	"os"
@@ -46,6 +47,7 @@ type Config struct {
 	CAFile             string // CA bundle (PEM) used to verify the FortiGate certificate
 	InsecureSkipVerify bool
 	Timeout            time.Duration
+	Log                *slog.Logger // logs the body of error responses at debug level; may be nil
 }
 
 // Client is a FortiOS REST API client.
@@ -151,8 +153,12 @@ func (c *Client) do(ctx context.Context, method, name string, body any) (*respon
 		}
 	}
 	if res.StatusCode >= 300 || (r.Status != "" && r.Status != "success") {
+		if c.cfg.Log != nil {
+			c.cfg.Log.Debug("error response", "method", method, "zone", name, "httpStatus", res.StatusCode, "body", string(raw))
+		}
 		msg := r.CLIError
-		if msg == "" {
+		if msg == "" && r.Status == "" {
+			// Not the usual JSON, for example an error page.
 			msg = strings.TrimSpace(string(raw))
 			if len(msg) > 200 {
 				msg = msg[:200]
@@ -173,7 +179,11 @@ type APIError struct {
 }
 
 func (e *APIError) Error() string {
-	return fmt.Sprintf("%s dns-database/%s: HTTP %d (error %d): %s", e.Method, e.Zone, e.StatusCode, e.Code, e.Message)
+	s := fmt.Sprintf("%s dns-database/%s: HTTP %d (error %d)", e.Method, e.Zone, e.StatusCode, e.Code)
+	if e.Message != "" {
+		s += ": " + e.Message
+	}
+	return s
 }
 
 // GetZone reads a zone.
