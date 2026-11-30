@@ -84,3 +84,17 @@ func TestAPIError(t *testing.T) {
 		t.Fatal("error message contains the token")
 	}
 }
+
+// FortiOS often reports only a code. The message must not be a piece of the JSON body.
+func TestAPIErrorWithoutMessage(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusInternalServerError)
+		_, _ = w.Write([]byte(`{"http_method":"PUT","revision":"8c7d","error":-6054,"status":"error","http_status":500}`))
+	}))
+	defer srv.Close()
+	c, _ := New(Config{BaseURL: srv.URL, Token: "secret"})
+	err := c.PutEntries(context.Background(), "z", nil)
+	if err == nil || err.Error() != "PUT dns-database/z: HTTP 500 (error -6054)" {
+		t.Fatalf("got %v", err)
+	}
+}
