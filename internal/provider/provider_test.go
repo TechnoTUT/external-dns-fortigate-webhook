@@ -2,10 +2,12 @@ package provider
 
 import (
 	"context"
+	"fmt"
 	"io"
 	"log/slog"
 	"net/netip"
 	"reflect"
+	"strings"
 	"testing"
 
 	"github.com/TechnoTUT/external-dns-fortigate-webhook/internal/endpoint"
@@ -178,5 +180,104 @@ func TestReversePrefix(t *testing.T) {
 		if _, err := reversePrefix(bad); err == nil {
 			t.Errorf("%s: expected an error", bad)
 		}
+	}
+}
+
+// ptrs returns ID and name of each PTR entry, keyed by address, and fails on a repeated address or ID.
+func ptrs(t *testing.T, es []fortigate.Entry) map[string]string {
+	t.Helper()
+	out, ids := map[string]string{}, map[int]bool{}
+	for _, e := range es {
+		if ids[e.ID] {
+			t.Fatalf("ID %d appears twice: %+v", e.ID, es)
+		}
+		ids[e.ID] = true
+		a, ok := ptrAddr(e)
+		if !ok {
+			continue
+		}
+		if _, dup := out[a.String()]; dup {
+			t.Fatalf("address %s appears twice: %+v", a, es)
+		}
+		out[a.String()] = fmt.Sprintf("%d %s", e.ID, e.Hostname)
+	}
+	return out
+}
+
+func forward(t *testing.T, names map[string]string) recordSet {
+	t.Helper()
+	s := recordSet{}
+	for n, ip := range names {
+		typ := "A"
+		if strings.Contains(ip, ":") {
+			typ = "AAAA"
+		}
+		if err := s.add(key{n + ".svc.technotut.net", typ}, []string{ip}, 0); err != nil {
+			t.Fatal(err)
+		}
+	}
+	return s
+}
+
+func TestReverseSharedAddress(t *testing.T) {
+	prefix := netip.MustParsePrefix("10.12.0.0/16")
+	fwd := forward(t, map[string]string{"ai": "10.12.0.1", "dash.live": "10.12.0.1", "dmx": "10.12.0.1", "moipctl": "10.12.0.3"})
+
+	// Nothing in the zone yet: the first name in order.
+	want := map[string]string{"10.12.0.1": "1 ai.svc.technotut.net.", "10.12.0.3": "2 moipctl.svc.technotut.net."}
+	if got := ptrs(t, reverseEntries(fwd, prefix, nil)); !reflect.DeepEqual(got, want) {
+		t.Fatalf("got %v", got)
+	}
+
+	// The name in the zone is kept while it is valid, with its ID.
+	cur := []fortigate.Entry{{ID: 4, Status: "enable", Type: "PTR", IP: "10.12.0.1", Hostname: "dash.live.svc.technotut.net."}}
+	want = map[string]string{"10.12.0.1": "4 dash.live.svc.technotut.net.", "10.12.0.3": "5 moipctl.svc.technotut.net."}
+	got := reverseEntries(fwd, prefix, cur)
+	if p := ptrs(t, got); !reflect.DeepEqual(p, want) {
+		t.Fatalf("got %v", p)
+	}
+	// Stable: the result is written once.
+	if !sameEntries(got, reverseEntries(fwd, prefix, got)) {
+		t.Fatal("the second pass differs")
+	}
+
+	// The name in the zone is gone: another one takes over.
+	delete(fwd, key{"dash.live.svc.technotut.net", "A"})
+	want["10.12.0.1"] = "4 ai.svc.technotut.net."
+	if p := ptrs(t, reverseEntries(fwd, prefix, got)); !reflect.DeepEqual(p, want) {
+		t.Fatalf("got %v", p)
+	}
+}
+
+func TestReverseKeepsIDs(t *testing.T) {
+	prefix := netip.MustParsePrefix("10.12.0.0/16")
+	cur := []fortigate.Entry{
+		{ID: 1, Type: "NS", Hostname: "@"},
+		{ID: 2, Type: "PTR", IP: "10.12.0.2", Hostname: "a.svc.technotut.net."},
+		{ID: 3, Type: "PTR", IP: "10.12.0.3", Hostname: "b.svc.technotut.net."},
+		{ID: 4, Type: "PTR", IP: "10.12.0.4", Hostname: "c.svc.technotut.net."},
+	}
+	// a is removed and 0 is new: b and c stay, and the new address does not reuse an ID.
+	fwd := forward(t, map[string]string{"0": "10.12.0.9", "b": "10.12.0.3", "c": "10.12.0.4"})
+	out := reverseEntries(fwd, prefix, cur)
+	want := map[string]string{
+		"10.12.0.9": "5 0.svc.technotut.net.",
+		"10.12.0.3": "3 b.svc.technotut.net.",
+		"10.12.0.4": "4 c.svc.technotut.net.",
+	}
+	if got := ptrs(t, out); !reflect.DeepEqual(got, want) {
+		t.Fatalf("got %v", got)
+	}
+	if out[0].Type != "NS" || out[0].ID != 1 {
+		t.Fatalf("NS not kept: %+v", out)
+	}
+}
+
+func TestReverseSharedAddressV6(t *testing.T) {
+	fwd := forward(t, map[string]string{"a": "2001:db8::1", "b": "2001:db8::1"})
+	cur := []fortigate.Entry{{ID: 7, Type: "PTR_V6", IPv6: "2001:DB8:0::1", Hostname: "b.svc.technotut.net."}}
+	got := ptrs(t, reverseEntries(fwd, netip.MustParsePrefix("2001:db8::/32"), cur))
+	if want := map[string]string{"2001:db8::1": "7 b.svc.technotut.net."}; !reflect.DeepEqual(got, want) {
+		t.Fatalf("got %v", got)
 	}
 }
