@@ -1,4 +1,4 @@
-FROM docker.io/library/golang:1.26 AS build
+FROM docker.io/library/golang:1.27 AS build
 WORKDIR /src
 COPY go.mod ./
 RUN go mod download
